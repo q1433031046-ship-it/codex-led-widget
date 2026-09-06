@@ -34,7 +34,9 @@ const {
   chooseSnapEdge,
   collapsedBounds,
   collapsedShapeRects,
+  constrainBoundsToWorkArea,
   expandedShapeRects,
+  scaleShapeRects,
   isMagnetEdge,
   meterSideForEdge,
   normalizeScaleFactor,
@@ -1396,6 +1398,15 @@ function animateMainWindowTo(targetBounds, duration = MAGNET_ANIMATION_MS, onCom
 
 function setMainWindowShape(mode = magnetState.expanded ? "expanded" : "collapsed") {
   if (!mainWindow || mainWindow.isDestroyed() || typeof mainWindow.setShape !== "function") return false;
+  // Free windows and user drags must not retain a screen-clipped native region.
+  if (mode === "expanded" && (!magnetEnabled() || !magnetState.edge || magnetUserMoveActive)) {
+    try {
+      mainWindow.setShape([]);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   const bounds = mainWindow.getBounds();
   const rects = mode === "collapsed"
     ? collapsedShapeRects(bounds, magnetState.edge, {
@@ -1406,7 +1417,10 @@ function setMainWindowShape(mode = magnetState.expanded ? "expanded" : "collapse
     : expandedShapeRects(bounds, magnetDisplay(bounds)?.workArea);
   if (!rects.length) return false;
   try {
-    mainWindow.setShape(rects);
+    // Electron 31 on Windows passes region rectangles in physical pixels.
+    // Use the window's current display, not the magnetic seam hysteresis display.
+    const scale = process.platform === "win32" ? screen.getDisplayMatching(bounds).scaleFactor : 1;
+    mainWindow.setShape(scaleShapeRects(rects, scale));
     return true;
   } catch {
     return false;
@@ -1565,9 +1579,19 @@ function scheduleMagnetMoveFinished() {
 }
 
 function handleMagnetMoveFinished() {
-  if (!magnetEnabled() || magnetProgrammaticMove || !mainWindow || mainWindow.isDestroyed()) return;
+  if (magnetProgrammaticMove || !mainWindow || mainWindow.isDestroyed()) return;
   magnetUserMoveActive = false;
   const bounds = mainWindow.getBounds();
+  if (!magnetEnabled()) {
+    const display = screen.getDisplayMatching(bounds);
+    const nextBounds = constrainBoundsToWorkArea(bounds, display.workArea);
+    reconcileMagnetDisplay(nextBounds, display, { scale: false });
+    magnetState.expandedBounds = nextBounds;
+    setMainWindowBoundsProgrammatically(nextBounds);
+    setMainWindowShape("expanded");
+    saveWindowState(mainWindow, windowStatePath());
+    return;
+  }
   const display = magnetDisplay(bounds);
   const reconciled = reconcileMagnetDisplay(bounds, display);
   const nextBounds = reconciled.bounds || bounds;
@@ -1578,8 +1602,9 @@ function handleMagnetMoveFinished() {
   });
   if (edge) dockMainWindow(edge, nextBounds, { display });
   else {
-    if (reconciled.scaleChanged) setMainWindowBoundsProgrammatically(nextBounds);
-    undockMainWindow(nextBounds, { preserveDisplay: true, display });
+    const visibleBounds = constrainBoundsToWorkArea(nextBounds, display.workArea);
+    setMainWindowBoundsProgrammatically(visibleBounds);
+    undockMainWindow(visibleBounds, { preserveDisplay: true, display });
   }
 }
 
@@ -1708,6 +1733,7 @@ function createWindow() {
     magnetMoveSettleTimer = null;
     magnetUserMoveActive = true;
     magnetState.expanded = true;
+    setMainWindowShape("expanded");
     notifyMagnetState();
   });
   mainWindow.on("move", () => {
@@ -1727,6 +1753,17 @@ function createWindow() {
     magnetUserMoveActive = false;
     saveWindowState(mainWindow, windowStatePath());
   });
+  mainWindow.on("closed", () => {
+    mainWindow = null;
+    stopMagnetAnimation();
+    cancelMagnetRetract();
+    clearTimeout(mainWindowStateSaveTimer);
+    mainWindowStateSaveTimer = null;
+    clearTimeout(magnetProgrammaticMoveResetTimer);
+    magnetProgrammaticMoveResetTimer = null;
+    magnetProgrammaticMove = false;
+    if (!isQuitting) rebuildTrayMenu();
+  });
 
   mainWindow.loadFile(path.join(__dirname, "../renderer/index.html"));
   mainWindow.once("ready-to-show", () => {
@@ -1745,6 +1782,12 @@ function createWindow() {
       saveWindowState(mainWindow, windowStatePath());
       mainWindow.showInactive();
     } else {
+      const bounds = mainWindow.getBounds();
+      const display = screen.getDisplayMatching(bounds);
+      const visibleBounds = constrainBoundsToWorkArea(bounds, display.workArea);
+      reconcileMagnetDisplay(visibleBounds, display, { scale: false });
+      magnetState.expandedBounds = visibleBounds;
+      setMainWindowBoundsProgrammatically(visibleBounds);
       setMainWindowShape("expanded");
       mainWindow.show();
     }
@@ -2255,7 +2298,7 @@ function buildQuickMenuTemplate() {
   return [
     ...quotaItems,
     { type: "separator" },
-    { label: mainWindow?.isVisible?.() ? "隐藏悬浮窗" : "显示悬浮窗", click: toggleWindow },
+    { label: mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() ? "隐藏悬浮窗" : "显示悬浮窗", click: toggleWindow },
     { label: "刷新额度", click: () => refreshQuotaSnapshot().catch(() => {}) },
     { label: "悬浮窗置顶", type: "checkbox", checked: isAlwaysOnTop, click: (item) => setAlwaysOnTop(item.checked) },
     { label: "打开额度统计", click: showStatsWindow },
@@ -2278,7 +2321,7 @@ function rebuildTrayMenu() {
   tray.setContextMenu(trayMenu);
 }
 function applyAlwaysOnTop() {
-  if (!mainWindow) return;
+  if (!mainWindow || mainWindow.isDestroyed()) return;
   if (isAlwaysOnTop) {
     const level = magnetEnabled() && magnetState.edge && !magnetState.expanded ? "floating" : "screen-saver";
     mainWindow.setAlwaysOnTop(true, level);
@@ -2308,7 +2351,7 @@ function updateTrayQuota(quota) {
 function setAlwaysOnTop(value) {
   isAlwaysOnTop = Boolean(value);
   setDisplayPreferences({ alwaysOnTop: isAlwaysOnTop });
-  if (mainWindow) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
     applyAlwaysOnTop();
     mainWindow.webContents.send("window:alwaysOnTopChanged", isAlwaysOnTop);
   }
@@ -2317,7 +2360,11 @@ function setAlwaysOnTop(value) {
 }
 
 function toggleWindow() {
-  if (!mainWindow) return;
+  if (isQuitting) return;
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+    return;
+  }
   if (mainWindow.isVisible()) {
     mainWindow.hide();
   } else {

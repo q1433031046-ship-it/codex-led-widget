@@ -147,7 +147,9 @@ async function requestAccountDataAttempt(options = {}) {
   try {
     await session.start();
     onPhase("checking");
-    let accountState = await session.request("account/read", { refreshToken: true });
+    // Inspect the existing session without forcing a token refresh on every poll.
+    // The authenticated quota request below remains the authority for access.
+    let accountState = await session.request("account/read", { refreshToken: false });
 
     if (!accountState?.account && options.ensureAuthenticated) {
       onPhase("login_required");
@@ -173,7 +175,7 @@ async function requestAccountDataAttempt(options = {}) {
       if (!completed?.success) {
         throw new Error(completed?.error || "Codex 登录未完成。");
       }
-      accountState = await session.request("account/read", { refreshToken: true });
+      accountState = await session.request("account/read", { refreshToken: false });
     }
 
     if (!accountState?.account) throw new CodexAuthRequiredError();

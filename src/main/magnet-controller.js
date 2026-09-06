@@ -210,6 +210,19 @@ function collapsedShapeRects(bounds, edge, options = {}) {
   return [{ x: 0, y: 0, width, height: strip }];
 }
 
+function scaleShapeRects(rects, scaleFactor = 1) {
+  const scale = normalizeScaleFactor(scaleFactor) || 1;
+  return rects.map((rect) => {
+    const x = Math.round(rect.x * scale);
+    const y = Math.round(rect.y * scale);
+    return {
+      x, y,
+      width: Math.round((rect.x + rect.width) * scale) - x,
+      height: Math.round((rect.y + rect.height) * scale) - y
+    };
+  });
+}
+
 function expandedShapeRects(bounds, clipBounds) {
   if (!validRect(bounds)) return [];
   const left = Number.isFinite(clipBounds?.x) ? Math.max(bounds.x, clipBounds.x) : bounds.x;
@@ -273,6 +286,7 @@ module.exports = {
   collapsedBounds,
   collapsedShapeRects,
   expandedShapeRects,
+  scaleShapeRects,
   isMagnetEdge,
   meterSideForEdge,
   pointInRect,

@@ -39,6 +39,19 @@ function fakeSession({ loggedIn = false, loginSucceeds = true } = {}) {
 }
 
 (async () => {
+  const existingLogin = fakeSession({ loggedIn: true });
+  const originalRequest = existingLogin.request.bind(existingLogin);
+  existingLogin.request = async (method, params) => {
+    // Observed CLI behavior: forcing token refresh returns an empty account,
+    // while ordinary account reads and authenticated quota requests succeed.
+    if (method === "account/read" && params?.refreshToken) return { account: null };
+    return originalRequest(method, params);
+  };
+  const existingResult = await requestAccountData({ createSession: () => existingLogin });
+  assert.ok(existingResult.account);
+  assert.ok(existingResult.rateLimits);
+  assert.equal(existingLogin.closed, true);
+
   const session = fakeSession();
   const phases = [];
   const urls = [];
@@ -70,7 +83,7 @@ function fakeSession({ loggedIn = false, loginSucceeds = true } = {}) {
     "account/usage/read",
     "close"
   ]);
-  assert.deepEqual(session.calls[1][1], { refreshToken: true });
+  assert.deepEqual(session.calls[1][1], { refreshToken: false });
   assert.equal(session.closed, true);
 
   const unauthenticated = fakeSession();

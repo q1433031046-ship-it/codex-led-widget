@@ -6,6 +6,7 @@ const {
   collapsedBounds,
   collapsedShapeRects,
   expandedShapeRects,
+  scaleShapeRects,
   snapExpandedBounds
 } = require("../src/main/magnet-controller");
 
@@ -37,19 +38,20 @@ app.whenReady().then(() => {
       const collapsed = collapsedBounds(docked, display.workArea, edge, { strip: 7 });
       const shape = collapsedShapeRects(collapsed, edge, { strip: 7 });
       window.setBounds(collapsed);
-      window.setShape(shape);
+      const scale = process.platform === "win32" ? screen.getDisplayMatching(window.getBounds()).scaleFactor : 1;
+      window.setShape(scaleShapeRects(shape, scale));
       assert.equal(shape.length, 1);
       assert.ok(shape[0].width > 0 && shape[0].height > 0);
       const preAnimationShape = expandedShapeRects(collapsed, display.workArea);
       assert.equal(preAnimationShape.length, 1);
       assert.ok(preAnimationShape[0].width > 0 && preAnimationShape[0].height > 0);
       window.setBounds(docked);
-      window.setShape([{ x: 0, y: 0, width: docked.width, height: docked.height }]);
+      window.setShape(scaleShapeRects([{ x: 0, y: 0, width: docked.width, height: docked.height }], scale));
       checks.push({ displayId: String(display.id), edge, collapsed, shape: shape[0] });
     }
   }
   window.destroy();
-  console.log(JSON.stringify({ displayCount: displays.length, checks }, null, 2));
+  console.log(JSON.stringify({ displayCount: displays.length, checkCount: checks.length, passed: true }));
   app.quit();
 }).catch((error) => {
   console.error(error);
