@@ -1,0 +1,18 @@
+const assert=require('node:assert/strict');
+const {createMotionGuard}=require('../src/main/magnet-motion');
+const motion=createMotionGuard();
+let a=motion.begin('expanding');
+assert.equal(motion.phase,'expanding');
+let b=motion.begin('collapsing');
+assert.equal(motion.isCurrent(a),false);
+assert.equal(motion.finish(a),false);
+assert.equal(motion.phase,'collapsing');
+assert.equal(motion.isCurrent(b),true);
+motion.cancel();
+assert.equal(motion.phase,'idle');
+assert.equal(motion.finish(b),false);
+let c=motion.begin('expanding');
+assert.equal(motion.finish(c),true);
+assert.equal(motion.isCurrent(c),false);
+assert.equal(motion.phase,'idle');
+console.log('magnet-motion-tests-passed');

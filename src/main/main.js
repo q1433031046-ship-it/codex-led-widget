@@ -42,9 +42,13 @@ const {
   normalizeScaleFactor,
   pointInRect,
   resolveDisplayForBounds,
-  scaleBoundsForDisplay,
+  resolveDockDisplay,
+  reanchorDockedBounds,
+  planDragPlacement,
+  pointInDisplayWorkArea,
   snapExpandedBounds
 } = require("./magnet-controller");
+const { createMotionGuard } = require("./magnet-motion");
 const PRODUCT_NAME = "Codex 额度桌面助手";
 const LEGACY_USER_DATA_DIRECTORY = "codex-led-widget";
 const QUOTA_STATS_SCHEMA_VERSION = 3;
@@ -93,6 +97,13 @@ let quotaRefreshTimer = null;
 let magnetPollTimer = null;
 let magnetRetractTimer = null;
 let magnetAnimationTimer = null;
+const magnetMotion = createMotionGuard();
+let magnetDragOrigin = null;
+let magnetNativeMoveActive = false;
+let magnetNativeResizeActive = false;
+let magnetRendererResizeActive = false;
+let magnetTopologyPending = false;
+let magnetCollapseBlocked = false;
 let magnetProgrammaticMoveResetTimer = null;
 let magnetMoveSettleTimer = null;
 let magnetMenuOpen = false;
@@ -109,6 +120,7 @@ let magnetState = {
   edge: null,
   displayId: null,
   displayScaleFactor: null,
+  displayWorkArea: null,
   expanded: true,
   expandedBounds: null,
   meterSide: "left"
@@ -212,17 +224,22 @@ function hasVisibleWindowArea(bounds) {
   });
 }
 
+function hasFiniteRect(rect) {
+  return [rect?.x, rect?.y, rect?.width, rect?.height].every(Number.isFinite) && rect.width > 0 && rect.height > 0;
+}
+
 function loadWindowState(filePath, defaults, minimums) {
   try {
     const saved = JSON.parse(fs.readFileSync(filePath, "utf8"));
     const state = {
-      width: Math.max(minimums.width, Number(saved.width) || defaults.width),
-      height: Math.max(minimums.height, Number(saved.height) || defaults.height),
-      x: Number(saved.x),
-      y: Number(saved.y),
+      width: Math.max(minimums.width, Number.isFinite(saved.width) ? Math.min(32768, saved.width) : defaults.width),
+      height: Math.max(minimums.height, Number.isFinite(saved.height) ? Math.min(32768, saved.height) : defaults.height),
+      x: Number.isFinite(saved.x) ? saved.x : null,
+      y: Number.isFinite(saved.y) ? saved.y : null,
       magnetEdge: isMagnetEdge(saved.magnetEdge) ? saved.magnetEdge : null,
       displayId: saved.displayId ?? null,
-      displayScaleFactor: normalizeScaleFactor(saved.displayScaleFactor)
+      displayScaleFactor: normalizeScaleFactor(saved.displayScaleFactor),
+      displayWorkArea: saved.displayWorkArea && hasFiniteRect(saved.displayWorkArea) ? saved.displayWorkArea : null
     };
     state.hasPosition = hasVisibleWindowArea(state);
     return state;
@@ -234,12 +251,14 @@ function loadWindowState(filePath, defaults, minimums) {
 function saveWindowState(targetWindow, filePath) {
   if (!targetWindow || targetWindow.isDestroyed()) return;
   const isMain = targetWindow === mainWindow;
+  if (isMain && (magnetUserMoveActive || magnetNativeResizeActive)) return;
   const sourceBounds = isMain && magnetState.expandedBounds
     ? magnetState.expandedBounds
     : targetWindow.getBounds();
+  if (!hasFiniteRect(sourceBounds)) return;
   const { x, y, width, height } = sourceBounds;
   try {
-    fs.writeFileSync(filePath, JSON.stringify({
+    atomicWrite(filePath, {
       x,
       y,
       width,
@@ -247,9 +266,10 @@ function saveWindowState(targetWindow, filePath) {
       ...(isMain ? {
         magnetEdge: magnetState.edge,
         displayId: magnetState.displayId,
-        displayScaleFactor: normalizeScaleFactor(magnetState.displayScaleFactor)
+        displayScaleFactor: normalizeScaleFactor(magnetState.displayScaleFactor),
+        displayWorkArea: magnetState.displayWorkArea || null
       } : {})
-    }), "utf8");
+    });
   } catch {
     // Keep the active layout when persistence is temporarily unavailable.
   }
@@ -784,47 +804,62 @@ function persistCurrentAccountScopedState() {
 }
 
 function restoreAccountWindowState() {
+  stopMagnetAnimation();
+  cancelMagnetRetract();
+  magnetDragOrigin = null;
+  magnetNativeMoveActive = false;
+  magnetNativeResizeActive = false;
+  magnetRendererResizeActive = false;
+  magnetTopologyPending = false;
+  magnetCollapseBlocked = false;
   clearTimeout(magnetMoveSettleTimer);
   magnetMoveSettleTimer = null;
   magnetUserMoveActive = false;
   const savedState = loadWindowState(windowStatePath(), DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE);
-  if (mainWindow && !mainWindow.isDestroyed() && savedState.hasPosition) {
+  if (mainWindow && !mainWindow.isDestroyed() && (savedState.hasPosition ||
+      (isMagnetEdge(savedState.magnetEdge) && hasFiniteRect(savedState)))) {
     const rememberedBounds = {
       x: savedState.x,
       y: savedState.y,
       width: savedState.width,
       height: savedState.height
     };
-    const display = resolveDisplayForBounds(screen.getAllDisplays(), rememberedBounds, savedState.displayId);
-    const edge = display && displayPreferences.magneticEnabled && isMagnetEdge(savedState.magnetEdge)
-      ? savedState.magnetEdge
-      : null;
-    const scaledBounds = scaleBoundsForDisplay(
-      rememberedBounds,
-      savedState.displayScaleFactor,
-      display?.scaleFactor
-    );
-    const expandedBounds = edge ? snapExpandedBounds(scaledBounds, display.workArea, edge) : scaledBounds;
+    const edge = displayPreferences.magneticEnabled && isMagnetEdge(savedState.magnetEdge) ? savedState.magnetEdge : null;
+    const displays = screen.getAllDisplays();
+    const display = (edge ? resolveDockDisplay(displays, rememberedBounds, savedState.displayId)
+      : resolveDisplayForBounds(displays, rememberedBounds, savedState.displayId)) || screen.getPrimaryDisplay();
+    const expandedBounds = edge
+      ? reanchorDockedBounds(rememberedBounds, savedState.displayWorkArea, display, edge, savedState.displayScaleFactor)
+      : constrainBoundsToWorkArea(rememberedBounds, display.workArea);
     magnetState = {
       edge,
       displayId: display?.id ?? savedState.displayId ?? null,
       displayScaleFactor: normalizeScaleFactor(display?.scaleFactor) || savedState.displayScaleFactor || null,
+      displayWorkArea: { ...display.workArea },
       expanded: true,
       expandedBounds,
       meterSide: resolveMeterSide(edge, "left")
     };
     setMainWindowBoundsProgrammatically(expandedBounds);
+    setMainWindowShape("expanded");
+    notifyMagnetState();
     saveWindowState(mainWindow, windowStatePath());
   } else if (mainWindow && !mainWindow.isDestroyed()) {
     const currentBounds = mainWindow.getBounds();
+    const display = screen.getDisplayMatching(currentBounds);
+    const bounds = constrainBoundsToWorkArea(currentBounds, display.workArea);
     magnetState = {
       edge: null,
       displayId: null,
       displayScaleFactor: null,
+      displayWorkArea: null,
       expanded: true,
-      expandedBounds: currentBounds,
+      expandedBounds: bounds,
       meterSide: resolveMeterSide(null, "left")
     };
+    rememberDisplay(display);
+    setMainWindowBoundsProgrammatically(bounds);
+    setMainWindowShape("expanded");
     notifyMagnetState();
   }
   const statsState = loadWindowState(statsWindowStatePath(), DEFAULT_STATS_WINDOW_SIZE, MIN_STATS_WINDOW_SIZE);
@@ -1297,26 +1332,16 @@ function magnetDisplay(bounds = mainWindow?.getBounds() || magnetState.expandedB
   return resolveDisplayForBounds(displays, bounds, magnetState.displayId, { hysteresis }) || screen.getPrimaryDisplay();
 }
 
-function reconcileMagnetDisplay(bounds, display, options = {}) {
-  if (!display) return { bounds: bounds ? { ...bounds } : bounds, changed: false, scaleChanged: false };
-  const previousId = magnetState.displayId;
-  const previousScale = normalizeScaleFactor(magnetState.displayScaleFactor);
-  const nextScale = normalizeScaleFactor(display.scaleFactor);
-  const displayChanged = previousId !== null && previousId !== undefined && !sameDisplayId(previousId, display.id);
-  const scaleChanged = Boolean(previousScale && nextScale && Math.abs(previousScale - nextScale) >= 0.0001);
-  const shouldScale = options.scale !== false && previousScale && nextScale &&
-    (displayChanged || scaleChanged);
-  const normalizedBounds = shouldScale
-    ? scaleBoundsForDisplay(bounds, previousScale, nextScale, options.anchor || "center")
-    : (bounds ? { ...bounds } : bounds);
-  magnetState.displayId = display.id;
-  magnetState.displayScaleFactor = nextScale || previousScale || null;
-  return {
-    bounds: normalizedBounds,
-    changed: displayChanged,
-    scaleChanged: shouldScale
-  };
+function dockOwnerDisplay() {
+  return resolveDockDisplay(screen.getAllDisplays(), magnetState.expandedBounds, magnetState.displayId) || screen.getPrimaryDisplay();
 }
+
+function rememberDisplay(display) {
+  magnetState.displayId = display.id;
+  magnetState.displayScaleFactor = normalizeScaleFactor(display.scaleFactor) || null;
+  magnetState.displayWorkArea = { ...display.workArea };
+}
+
 
 function magnetRuntimePayload() {
   return {
@@ -1359,6 +1384,7 @@ function setMainWindowBoundsProgrammatically(bounds) {
 }
 
 function stopMagnetAnimation() {
+  magnetMotion.cancel();
   if (magnetAnimationTimer) clearInterval(magnetAnimationTimer);
   magnetAnimationTimer = null;
 }
@@ -1366,15 +1392,17 @@ function stopMagnetAnimation() {
 function animateMainWindowTo(targetBounds, duration = MAGNET_ANIMATION_MS, onComplete = null, onFrame = null) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   stopMagnetAnimation();
-  const start = mainWindow.getBounds();
+  const window = mainWindow;
+  const token = magnetMotion.begin(magnetState.expanded ? "expanding" : "collapsing");
+  const start = window.getBounds();
   const startedAt = Date.now();
-  let completed = false;
   const tick = () => {
-    if (!mainWindow || mainWindow.isDestroyed()) {
+    if (!magnetMotion.isCurrent(token)) return;
+    if (window !== mainWindow || window.isDestroyed()) {
       stopMagnetAnimation();
       return;
     }
-    const progress = Math.min(1, (Date.now() - startedAt) / Math.max(1, duration));
+    const progress = duration <= 1 ? 1 : Math.min(1, (Date.now() - startedAt) / Math.max(1, duration));
     const eased = 1 - Math.pow(1 - progress, 3);
     setMainWindowBoundsProgrammatically({
       x: start.x + (targetBounds.x - start.x) * eased,
@@ -1383,23 +1411,21 @@ function animateMainWindowTo(targetBounds, duration = MAGNET_ANIMATION_MS, onCom
       height: targetBounds.height
     });
     if (typeof onFrame === "function") onFrame();
-    if (progress >= 1) {
-      stopMagnetAnimation();
-      setMainWindowBoundsProgrammatically(targetBounds);
-      if (!completed) {
-        completed = true;
-        if (typeof onComplete === "function") onComplete();
-      }
+    if (progress >= 1 && magnetMotion.finish(token)) {
+      if (magnetAnimationTimer) clearInterval(magnetAnimationTimer);
+      magnetAnimationTimer = null;
+      if (typeof onComplete === "function") onComplete();
     }
   };
+  // Install the timer first so an immediate completion cannot leave an orphan interval.
+  if (duration > 1) magnetAnimationTimer = setInterval(tick, 16);
   tick();
-  magnetAnimationTimer = setInterval(tick, 16);
 }
 
 function setMainWindowShape(mode = magnetState.expanded ? "expanded" : "collapsed") {
   if (!mainWindow || mainWindow.isDestroyed() || typeof mainWindow.setShape !== "function") return false;
   // Free windows and user drags must not retain a screen-clipped native region.
-  if (mode === "expanded" && (!magnetEnabled() || !magnetState.edge || magnetUserMoveActive)) {
+  if (mode === "expanded" && (!magnetEnabled() || !magnetState.edge || magnetUserMoveActive || magnetNativeResizeActive)) {
     try {
       mainWindow.setShape([]);
       return true;
@@ -1408,13 +1434,23 @@ function setMainWindowShape(mode = magnetState.expanded ? "expanded" : "collapse
     }
   }
   const bounds = mainWindow.getBounds();
-  const rects = mode === "collapsed"
-    ? collapsedShapeRects(bounds, magnetState.edge, {
+  const visible = expandedShapeRects(bounds, dockOwnerDisplay()?.workArea);
+  let rects = visible;
+  if (mode === "collapsed") {
+    const strip = collapsedShapeRects(bounds, magnetState.edge, {
       strip: MAGNET_VISIBLE_STRIP,
       keepMeter: magnetGeometry.keepMeter && ["left", "right"].includes(magnetState.edge),
       sideVisible: magnetGeometry.sideVisible
-    })
-    : expandedShapeRects(bounds, magnetDisplay(bounds)?.workArea);
+    });
+    // Native window managers may clamp the requested position. Intersect the
+    // intended strip with the actual owner-visible portion, never paint a
+    // strip that is physically on another screen.
+    rects = strip.flatMap((a) => visible.map((b) => {
+      const x = Math.max(a.x, b.x), y = Math.max(a.y, b.y);
+      return { x, y, width: Math.min(a.x + a.width, b.x + b.width) - x,
+        height: Math.min(a.y + a.height, b.y + b.height) - y };
+    })).filter((r) => r.width > 0 && r.height > 0);
+  }
   if (!rects.length) return false;
   try {
     // Electron 31 on Windows passes region rectangles in physical pixels.
@@ -1429,12 +1465,32 @@ function setMainWindowShape(mode = magnetState.expanded ? "expanded" : "collapse
 
 function magnetCollapsedBounds() {
   if (!magnetState.edge || !magnetState.expandedBounds) return null;
-  const display = magnetDisplay(magnetState.expandedBounds);
+  const display = dockOwnerDisplay();
   return collapsedBounds(magnetState.expandedBounds, display.workArea, magnetState.edge, {
     strip: MAGNET_VISIBLE_STRIP,
     keepMeter: magnetGeometry.keepMeter && ["left", "right"].includes(magnetState.edge),
     sideVisible: magnetGeometry.sideVisible
   });
+}
+
+function recoverVisibleDock() {
+  stopMagnetAnimation();
+  cancelMagnetRetract();
+  magnetCollapseBlocked = true;
+  magnetState.expanded = true;
+  setMainWindowBoundsProgrammatically(magnetState.expandedBounds);
+  // At the fully contained expanded location it is safe to clear a stale region.
+  try { mainWindow.setShape([]); } catch {}
+  applyAlwaysOnTop();
+  notifyMagnetState();
+}
+
+function clipDockFrame(mode = "transition") {
+  if (!setMainWindowShape(mode)) {
+    recoverVisibleDock();
+    return false;
+  }
+  return true;
 }
 
 function cancelMagnetRetract() {
@@ -1443,50 +1499,37 @@ function cancelMagnetRetract() {
 }
 
 function expandMagnetWindow(options = {}) {
-  if (!magnetEnabled() || !magnetState.edge || !magnetState.expandedBounds) return;
+  if (!magnetEnabled() || !magnetState.edge || !magnetState.expandedBounds || !mainWindow || mainWindow.isDestroyed()) return;
   cancelMagnetRetract();
-  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
-    // Wake the renderer before the native bounds animation starts. The
-    // collapsed strip remains the only painted area until the window settles.
-    mainWindow.webContents.send("window:magnetWillExpand");
-  }
+  if (!mainWindow.webContents.isDestroyed()) mainWindow.webContents.send("window:magnetWillExpand");
   magnetState.expanded = true;
   notifyMagnetState();
   if (!mainWindow.isVisible()) mainWindow.showInactive();
   applyAlwaysOnTop();
   const duration = options.immediate ? 1 : MAGNET_ANIMATION_MS;
-  // Reveal the full local surface before moving the window. Keeping the
-  // collapsed shape during this animation masks the prewarmed frame until
-  // the final tick, which is the visible hover delay users notice.
-  setMainWindowShape("expanded");
-  const startAnimation = () => {
-    if (!magnetState.expanded || !mainWindow || mainWindow.isDestroyed()) return;
-    animateMainWindowTo(
-      magnetState.expandedBounds,
-      duration,
-      () => setMainWindowShape("expanded"),
-      () => setMainWindowShape("expanded")
-    );
-  };
-  // Give the renderer one event-loop turn to paint the prewarmed frame.
-  if (duration <= 1) startAnimation();
-  else setTimeout(startAnimation, 0);
+  // Both directions clip to the dock owner's work area at every frame, including shared seams.
+  if (!clipDockFrame("transition")) return;
+  animateMainWindowTo(magnetState.expandedBounds, duration,
+    () => clipDockFrame("expanded"), () => clipDockFrame("transition"));
 }
 
 function collapseMagnetWindow(options = {}) {
-  if (!magnetEnabled() || !magnetState.edge || !magnetState.expandedBounds || magnetMenuOpen) return;
+  if (!magnetEnabled() || !magnetState.edge || !magnetState.expandedBounds || magnetMenuOpen ||
+      magnetUserMoveActive || magnetNativeResizeActive || magnetRendererResizeActive || magnetCollapseBlocked) return;
   cancelMagnetRetract();
   const target = magnetCollapsedBounds();
   if (!target) return;
   magnetState.expanded = false;
   notifyMagnetState();
   applyAlwaysOnTop();
-  setMainWindowShape("collapsed");
-  animateMainWindowTo(target, options.immediate ? 1 : MAGNET_ANIMATION_MS, () => setMainWindowShape("collapsed"));
+  if (!clipDockFrame("transition")) return;
+  animateMainWindowTo(target, options.immediate ? 1 : MAGNET_ANIMATION_MS,
+    () => clipDockFrame("collapsed"), () => clipDockFrame("transition"));
 }
 
 function scheduleMagnetRetract() {
-  if (magnetRetractTimer || magnetMenuOpen || !magnetState.expanded) return;
+  if (magnetRetractTimer || magnetMenuOpen || !magnetState.expanded || magnetUserMoveActive ||
+      magnetNativeResizeActive || magnetRendererResizeActive || magnetCollapseBlocked || magnetMotion.phase !== "idle") return;
   if (MAGNET_RETRACT_DELAY <= 0) {
     collapseMagnetWindow();
     return;
@@ -1501,10 +1544,10 @@ function dockMainWindow(edge, sourceBounds = mainWindow?.getBounds(), options = 
   if (!magnetEnabled() || !isMagnetEdge(edge) || !sourceBounds || !mainWindow || mainWindow.isDestroyed()) return false;
   cancelMagnetRetract();
   stopMagnetAnimation();
-  const display = options.display || magnetDisplay(sourceBounds);
+  magnetCollapseBlocked = false;
+  const display = options.display || magnetDisplay(sourceBounds, { hysteresis: 0 });
   magnetState.edge = edge;
-  magnetState.displayId = display.id;
-  magnetState.displayScaleFactor = normalizeScaleFactor(display.scaleFactor) || magnetState.displayScaleFactor || null;
+  rememberDisplay(display);
   magnetState.expandedBounds = snapExpandedBounds(sourceBounds, display.workArea, edge);
   magnetState.expanded = options.collapsed !== true;
   magnetState.meterSide = resolveMeterSide(edge, magnetState.meterSide);
@@ -1523,13 +1566,17 @@ function undockMainWindow(bounds = mainWindow?.getBounds(), options = {}) {
   clearTimeout(magnetMoveSettleTimer);
   magnetMoveSettleTimer = null;
   magnetUserMoveActive = false;
+  magnetNativeMoveActive = false;
+  magnetNativeResizeActive = false;
+  magnetDragOrigin = null;
+  magnetCollapseBlocked = false;
   magnetState.edge = null;
   if (options.preserveDisplay !== true) {
     magnetState.displayId = null;
     magnetState.displayScaleFactor = null;
+    magnetState.displayWorkArea = null;
   } else if (options.display) {
-    magnetState.displayId = options.display.id;
-    magnetState.displayScaleFactor = normalizeScaleFactor(options.display.scaleFactor) || magnetState.displayScaleFactor || null;
+    rememberDisplay(options.display);
   }
   magnetState.expanded = true;
   magnetState.expandedBounds = bounds ? { ...bounds } : magnetState.expandedBounds;
@@ -1555,17 +1602,15 @@ function setMagneticEnabled(value) {
   notifyMagnetState();
   const bounds = mainWindow?.getBounds();
   if (bounds) {
-    const display = magnetDisplay(bounds);
-    const reconciled = reconcileMagnetDisplay(bounds, display);
-    const nextBounds = reconciled.bounds || bounds;
-    magnetState.expandedBounds = nextBounds;
-    const edge = chooseSnapEdge(nextBounds, display.workArea, {
-      threshold: MAGNET_SNAP_DISTANCE,
-      cornerHysteresis: MAGNET_CORNER_HYSTERESIS,
-      previousEdge: magnetState.edge
+    const display = magnetDisplay(bounds, { hysteresis: 0 });
+    const placement = planDragPlacement(bounds, display, null, {
+      magnetic: true, threshold: MAGNET_SNAP_DISTANCE, cornerHysteresis: MAGNET_CORNER_HYSTERESIS
     });
-    if (edge) dockMainWindow(edge, nextBounds, { display });
-    else if (reconciled.scaleChanged) setMainWindowBoundsProgrammatically(nextBounds);
+    if (placement.edge) dockMainWindow(placement.edge, placement.bounds, { display });
+    else {
+      setMainWindowBoundsProgrammatically(placement.bounds);
+      undockMainWindow(placement.bounds, { preserveDisplay: true, display });
+    }
   }
   return true;
 }
@@ -1574,7 +1619,11 @@ function scheduleMagnetMoveFinished() {
   clearTimeout(magnetMoveSettleTimer);
   magnetMoveSettleTimer = setTimeout(() => {
     magnetMoveSettleTimer = null;
+    if ((magnetNativeMoveActive && process.platform === "win32") || magnetNativeResizeActive) return;
+    magnetNativeMoveActive = false;
     handleMagnetMoveFinished();
+    magnetDragOrigin = null;
+    if (magnetTopologyPending) reanchorMagnetWindow();
   }, 180);
 }
 
@@ -1582,29 +1631,20 @@ function handleMagnetMoveFinished() {
   if (magnetProgrammaticMove || !mainWindow || mainWindow.isDestroyed()) return;
   magnetUserMoveActive = false;
   const bounds = mainWindow.getBounds();
-  if (!magnetEnabled()) {
-    const display = screen.getDisplayMatching(bounds);
-    const nextBounds = constrainBoundsToWorkArea(bounds, display.workArea);
-    reconcileMagnetDisplay(nextBounds, display, { scale: false });
-    magnetState.expandedBounds = nextBounds;
-    setMainWindowBoundsProgrammatically(nextBounds);
-    setMainWindowShape("expanded");
-    saveWindowState(mainWindow, windowStatePath());
-    return;
-  }
-  const display = magnetDisplay(bounds);
-  const reconciled = reconcileMagnetDisplay(bounds, display);
-  const nextBounds = reconciled.bounds || bounds;
-  const edge = chooseSnapEdge(nextBounds, display.workArea, {
+  const enabled = magnetEnabled();
+  const display = magnetDisplay(bounds, { hysteresis: 0 });
+  const previousEdge = sameDisplayId(magnetState.displayId, display.id) ? magnetState.edge : null;
+  const placement = planDragPlacement(bounds, display, magnetDragOrigin, {
+    magnetic: enabled,
     threshold: MAGNET_SNAP_DISTANCE,
     cornerHysteresis: MAGNET_CORNER_HYSTERESIS,
-    previousEdge: magnetState.edge
+    previousEdge
   });
-  if (edge) dockMainWindow(edge, nextBounds, { display });
+  rememberDisplay(display);
+  if (placement.edge) dockMainWindow(placement.edge, placement.bounds, { display });
   else {
-    const visibleBounds = constrainBoundsToWorkArea(nextBounds, display.workArea);
-    setMainWindowBoundsProgrammatically(visibleBounds);
-    undockMainWindow(visibleBounds, { preserveDisplay: true, display });
+    setMainWindowBoundsProgrammatically(placement.bounds);
+    undockMainWindow(placement.bounds, { preserveDisplay: true, display });
   }
 }
 
@@ -1619,9 +1659,9 @@ function updateMagnetGeometry(value) {
   magnetGeometry = nextGeometry;
   if (!geometryChanged) return;
   if (magnetEnabled() && magnetState.edge && !magnetState.expanded) {
-    setMainWindowShape("collapsed");
     const target = magnetCollapsedBounds();
-    if (target) animateMainWindowTo(target, 130);
+    if (target && !magnetCollapseBlocked) animateMainWindowTo(target, 130,
+      () => clipDockFrame("collapsed"), () => clipDockFrame("transition"));
   }
 }
 
@@ -1632,9 +1672,15 @@ function pollMagnetCursor() {
     return;
   }
   const point = screen.getCursorScreenPoint();
-  const display = magnetDisplay(magnetState.expandedBounds);
+  const display = dockOwnerDisplay();
+  if (magnetUserMoveActive || magnetNativeResizeActive || magnetRendererResizeActive || magnetMotion.phase === "expanding") {
+    cancelMagnetRetract();
+    magnetPollTimer = setTimeout(pollMagnetCursor, 32);
+    return;
+  }
+  const insideOwner = pointInDisplayWorkArea(point, display.workArea);
   if (magnetState.expanded) {
-    if (magnetMenuOpen || pointInRect(point, magnetState.expandedBounds, 8)) cancelMagnetRetract();
+    if (magnetMenuOpen || (insideOwner && pointInRect(point, magnetState.expandedBounds, 8))) cancelMagnetRetract();
     else scheduleMagnetRetract();
   } else {
     const trigger = activationRect(magnetState.expandedBounds, display.workArea, magnetState.edge, {
@@ -1643,26 +1689,72 @@ function pollMagnetCursor() {
       keepMeter: magnetGeometry.keepMeter && ["left", "right"].includes(magnetState.edge),
       sideVisible: magnetGeometry.sideVisible
     });
-    if (pointInRect(point, trigger)) expandMagnetWindow();
+    if (insideOwner && pointInRect(point, trigger)) expandMagnetWindow();
   }
   magnetPollTimer = setTimeout(pollMagnetCursor, magnetState.expanded ? 32 : 90);
 }
 
 function reanchorMagnetWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (magnetUserMoveActive || magnetNativeResizeActive || magnetRendererResizeActive) {
+    magnetTopologyPending = true;
+    return;
+  }
+  magnetTopologyPending = false;
+  magnetCollapseBlocked = false;
   if (!magnetEnabled() || !magnetState.edge || !magnetState.expandedBounds) {
     ensureMainWindowVisible();
     return;
   }
+  cancelMagnetRetract();
+  stopMagnetAnimation();
   clearTimeout(magnetMoveSettleTimer);
   magnetMoveSettleTimer = null;
-  const display = magnetDisplay(mainWindow?.getBounds() || magnetState.expandedBounds);
-  const reconciled = reconcileMagnetDisplay(magnetState.expandedBounds, display);
-  magnetState.expandedBounds = snapExpandedBounds(reconciled.bounds || magnetState.expandedBounds, display.workArea, magnetState.edge);
+  const display = dockOwnerDisplay();
+  const expanded = reanchorDockedBounds(magnetState.expandedBounds, magnetState.displayWorkArea,
+    display, magnetState.edge, magnetState.displayScaleFactor);
+  rememberDisplay(display);
+  magnetState.expandedBounds = expanded;
   if (magnetState.expanded) {
-    setMainWindowBoundsProgrammatically(magnetState.expandedBounds);
+    setMainWindowBoundsProgrammatically(expanded);
     setMainWindowShape("expanded");
+  } else {
+    const target = magnetCollapsedBounds();
+    if (target) setMainWindowBoundsProgrammatically(target);
+    clipDockFrame("collapsed");
   }
-  else collapseMagnetWindow({ immediate: true });
+  notifyMagnetState();
+  saveWindowState(mainWindow, windowStatePath());
+}
+
+function finishNativeMove() {
+  if (magnetProgrammaticMove || !magnetUserMoveActive || magnetNativeResizeActive) return;
+  clearTimeout(magnetMoveSettleTimer);
+  magnetMoveSettleTimer = null;
+  magnetNativeMoveActive = false;
+  handleMagnetMoveFinished();
+  magnetDragOrigin = null;
+  if (magnetTopologyPending) reanchorMagnetWindow();
+}
+
+function finishNativeResize() {
+  if (!magnetNativeResizeActive || !mainWindow || mainWindow.isDestroyed()) return;
+  magnetNativeResizeActive = false;
+  if (magnetState.expanded) {
+    const bounds = mainWindow.getBounds();
+    if (magnetEnabled() && magnetState.edge) {
+      const display = dockOwnerDisplay();
+      dockMainWindow(magnetState.edge, bounds, { display });
+    } else {
+      const display = magnetDisplay(bounds, { hysteresis: 0 });
+      const visibleBounds = constrainBoundsToWorkArea(bounds, display.workArea);
+      rememberDisplay(display);
+      magnetState.expandedBounds = visibleBounds;
+      setMainWindowBoundsProgrammatically(visibleBounds);
+      setMainWindowShape("expanded");
+    }
+  }
+  if (magnetTopologyPending) reanchorMagnetWindow();
   saveWindowState(mainWindow, windowStatePath());
 }
 
@@ -1671,18 +1763,14 @@ function createWindow() {
   if (!savedState.hasPosition && isMagnetEdge(savedState.magnetEdge) &&
       Number.isFinite(savedState.x) && Number.isFinite(savedState.y)) {
     const rememberedBounds = { x: savedState.x, y: savedState.y, width: savedState.width, height: savedState.height };
-    const display = resolveDisplayForBounds(screen.getAllDisplays(), rememberedBounds, savedState.displayId);
+    const display = resolveDockDisplay(screen.getAllDisplays(), rememberedBounds, savedState.displayId);
     if (display) {
-      const scaledBounds = scaleBoundsForDisplay(
-        rememberedBounds,
-        savedState.displayScaleFactor,
-        display.scaleFactor
-      );
-      const recovered = snapExpandedBounds(scaledBounds, display.workArea, savedState.magnetEdge);
+      const recovered = reanchorDockedBounds(rememberedBounds, savedState.displayWorkArea, display, savedState.magnetEdge, savedState.displayScaleFactor);
       Object.assign(savedState, recovered, {
         hasPosition: true,
         displayId: display.id,
-        displayScaleFactor: normalizeScaleFactor(display.scaleFactor) || savedState.displayScaleFactor
+        displayScaleFactor: normalizeScaleFactor(display.scaleFactor) || savedState.displayScaleFactor,
+        displayWorkArea: { ...display.workArea }
       });
     }
   }
@@ -1713,6 +1801,7 @@ function createWindow() {
     edge: magnetEnabled() && isMagnetEdge(savedState.magnetEdge) ? savedState.magnetEdge : null,
     displayId: savedState.displayId,
     displayScaleFactor: savedState.displayScaleFactor,
+    displayWorkArea: savedState.displayWorkArea || null,
     expanded: !(magnetEnabled() && isMagnetEdge(savedState.magnetEdge)),
     expandedBounds: savedState.hasPosition
       ? { x: savedState.x, y: savedState.y, width: savedState.width, height: savedState.height }
@@ -1721,36 +1810,86 @@ function createWindow() {
   };
   applyAlwaysOnTop();
   mainWindow.on("resize", () => {
-    if (!magnetProgrammaticMove && magnetState.expanded) magnetState.expandedBounds = mainWindow.getBounds();
-    setMainWindowShape(magnetState.expanded ? "expanded" : "collapsed");
+    if (!magnetProgrammaticMove && magnetState.expanded && !magnetUserMoveActive) magnetState.expandedBounds = mainWindow.getBounds();
+    setMainWindowShape(magnetMotion.phase !== "idle" ? "transition" : magnetState.expanded ? "expanded" : "collapsed");
     scheduleMainWindowStateSave();
   });
   mainWindow.on("will-move", () => {
-    if (!magnetEnabled() || magnetProgrammaticMove) return;
+    // Native manual events are not emitted by programmatic setBounds.
+    if (magnetNativeMoveActive) return;
+    if (!magnetUserMoveActive) {
+      const bounds = mainWindow.getBounds();
+      const display = magnetState.edge ? dockOwnerDisplay() : magnetDisplay(bounds, { hysteresis: 0 });
+      magnetDragOrigin = { bounds: { ...(magnetState.expandedBounds || bounds) }, scaleFactor: display.scaleFactor };
+    }
+    magnetProgrammaticMove = false;
+    clearTimeout(magnetProgrammaticMoveResetTimer);
     cancelMagnetRetract();
     stopMagnetAnimation();
     clearTimeout(magnetMoveSettleTimer);
     magnetMoveSettleTimer = null;
+    magnetNativeMoveActive = true;
     magnetUserMoveActive = true;
     magnetState.expanded = true;
     setMainWindowShape("expanded");
     notifyMagnetState();
   });
   mainWindow.on("move", () => {
-    if (!magnetProgrammaticMove && magnetState.expanded) {
+    if (!magnetProgrammaticMove && magnetState.expanded && !magnetNativeResizeActive) {
       magnetUserMoveActive = true;
       magnetState.expandedBounds = mainWindow.getBounds();
-      scheduleMagnetMoveFinished();
+      // Windows emits moved when the native drag finishes. Never snap midway
+      // through a paused drag; retain a fallback only for non-native moves.
+      if (!magnetNativeMoveActive || process.platform !== "win32") scheduleMagnetMoveFinished();
     }
     scheduleMainWindowStateSave();
   });
   mainWindow.on("moved", () => {
-    if (!magnetProgrammaticMove && magnetUserMoveActive) scheduleMagnetMoveFinished();
+    finishNativeMove();
   });
+  mainWindow.on("will-resize", () => {
+    if (magnetNativeResizeActive) return;
+    magnetProgrammaticMove = false;
+    clearTimeout(magnetProgrammaticMoveResetTimer);
+    clearTimeout(magnetMoveSettleTimer);
+    magnetMoveSettleTimer = null;
+    cancelMagnetRetract();
+    stopMagnetAnimation();
+    magnetNativeResizeActive = true;
+    setMainWindowShape("expanded");
+  });
+  mainWindow.on("resized", () => {
+    finishNativeResize();
+  });
+  // Windows ends a native move/size modal loop with WM_EXITSIZEMOVE.
+  // Observe that message where available, with Electron's moved/resized as
+  // the fallback. Defer geometry mutations until after the native callback.
+  if (process.platform === "win32" && typeof mainWindow.hookWindowMessage === "function") {
+    const ownerWindow = mainWindow;
+    try {
+      ownerWindow.hookWindowMessage(0x0232, () => {
+        setImmediate(() => {
+          if (mainWindow !== ownerWindow || ownerWindow.isDestroyed()) return;
+          if (magnetNativeResizeActive) finishNativeResize();
+          else finishNativeMove();
+        });
+      });
+    } catch {
+      // Normal Electron moved/resized events remain available.
+    }
+  }
+  mainWindow.on("hide", () => { magnetRendererResizeActive = false; });
+  mainWindow.webContents.on("render-process-gone", () => { magnetRendererResizeActive = false; });
   mainWindow.on("close", () => {
     clearTimeout(magnetMoveSettleTimer);
     magnetMoveSettleTimer = null;
     magnetUserMoveActive = false;
+    magnetNativeMoveActive = false;
+    magnetNativeResizeActive = false;
+    magnetRendererResizeActive = false;
+    magnetDragOrigin = null;
+    magnetTopologyPending = false;
+    magnetCollapseBlocked = false;
     saveWindowState(mainWindow, windowStatePath());
   });
   mainWindow.on("closed", () => {
@@ -1762,20 +1901,25 @@ function createWindow() {
     clearTimeout(magnetProgrammaticMoveResetTimer);
     magnetProgrammaticMoveResetTimer = null;
     magnetProgrammaticMove = false;
+    magnetNativeMoveActive = false;
+    magnetNativeResizeActive = false;
+    magnetRendererResizeActive = false;
+    magnetUserMoveActive = false;
+    magnetDragOrigin = null;
     if (!isQuitting) rebuildTrayMenu();
   });
 
   mainWindow.loadFile(path.join(__dirname, "../renderer/index.html"));
   mainWindow.once("ready-to-show", () => {
     if (magnetState.edge && magnetState.expandedBounds) {
-      const display = magnetDisplay(magnetState.expandedBounds);
-      const reconciled = reconcileMagnetDisplay(magnetState.expandedBounds, display);
-      magnetState.expandedBounds = snapExpandedBounds(reconciled.bounds || magnetState.expandedBounds, display.workArea, magnetState.edge);
+      const display = dockOwnerDisplay();
+      magnetState.expandedBounds = reanchorDockedBounds(magnetState.expandedBounds, magnetState.displayWorkArea, display, magnetState.edge, magnetState.displayScaleFactor);
+      rememberDisplay(display);
       notifyMagnetState();
       const target = magnetCollapsedBounds();
       if (target) {
-        setMainWindowShape("collapsed");
         setMainWindowBoundsProgrammatically(target);
+        clipDockFrame("collapsed");
       }
       // Persist the re-anchored expanded bounds so a stale display/DPI
       // coordinate is repaired permanently instead of on every launch.
@@ -1785,7 +1929,7 @@ function createWindow() {
       const bounds = mainWindow.getBounds();
       const display = screen.getDisplayMatching(bounds);
       const visibleBounds = constrainBoundsToWorkArea(bounds, display.workArea);
-      reconcileMagnetDisplay(visibleBounds, display, { scale: false });
+      rememberDisplay(display);
       magnetState.expandedBounds = visibleBounds;
       setMainWindowBoundsProgrammatically(visibleBounds);
       setMainWindowShape("expanded");
@@ -1793,7 +1937,6 @@ function createWindow() {
     }
     if (!savedState.hasPosition && !magnetState.edge) {
       placeWindowBottomRight();
-      setTimeout(placeWindowBottomRight, 300);
     }
   });
 }
@@ -2229,12 +2372,17 @@ function placeWindowBottomRight(preferredDisplay = null) {
   const height = Math.min(Math.max(MIN_WINDOW_SIZE.height, Math.round(currentBounds.height)), Math.max(1, Math.round(workArea.height)));
   const right = workArea.x + workArea.width - width;
   const bottom = workArea.y + workArea.height - height;
-  mainWindow.setBounds({
+  const target = {
     x: Math.round(Math.max(workArea.x, Math.min(right, workArea.x + workArea.width - width - 24))),
     y: Math.round(Math.max(workArea.y, Math.min(bottom, workArea.y + workArea.height - height - 12))),
     width,
     height
-  });
+  };
+  rememberDisplay(display);
+  magnetState.expandedBounds = target;
+  setMainWindowBoundsProgrammatically(target);
+  setMainWindowShape("expanded");
+  saveWindowState(mainWindow, windowStatePath());
 }
 
 function isWithinWorkArea(bounds) {
@@ -2277,7 +2425,7 @@ function bindMagnetMenuHold(menu) {
     magnetOpenMenus.delete(menu);
     setTimeout(() => {
       magnetMenuOpen = magnetOpenMenus.size > 0;
-      if (!magnetMenuOpen) scheduleMagnetRetract();
+      if (!magnetMenuOpen) pollMagnetCursor();
     }, 110);
   });
 }
@@ -2380,6 +2528,19 @@ function toggleWindow() {
   }
 }
 
+function setRendererResizeActive(value) {
+  const active = value === true;
+  if (active === magnetRendererResizeActive) return;
+  magnetRendererResizeActive = active;
+  if (active) {
+    cancelMagnetRetract();
+    if (magnetEnabled() && magnetState.edge && !magnetState.expanded) expandMagnetWindow({ immediate: true });
+  } else {
+    if (magnetTopologyPending) reanchorMagnetWindow();
+    pollMagnetCursor();
+  }
+}
+
 function resizeMainWindowFromCorner(value) {
   if (!mainWindow || mainWindow.isDestroyed()) return null;
   const corner = String(value?.corner || "bottom-right");
@@ -2402,14 +2563,20 @@ function resizeMainWindowFromCorner(value) {
     next.height = Math.max(MIN_WINDOW_SIZE.height, bounds.height + dy);
   }
   if (magnetEnabled() && magnetState.edge && magnetState.expanded) {
-    const display = magnetDisplay(next);
+    const display = dockOwnerDisplay();
     magnetState.expandedBounds = snapExpandedBounds(next, display.workArea, magnetState.edge);
     setMainWindowBoundsProgrammatically(magnetState.expandedBounds);
     saveWindowState(mainWindow, windowStatePath());
     return magnetState.expandedBounds;
   }
-  mainWindow.setBounds(next);
-  return next;
+  const display = magnetDisplay(bounds, { hysteresis: 0 });
+  const visible = constrainBoundsToWorkArea(next, display.workArea);
+  rememberDisplay(display);
+  magnetState.expandedBounds = visible;
+  setMainWindowBoundsProgrammatically(visible);
+  setMainWindowShape("expanded");
+  saveWindowState(mainWindow, windowStatePath());
+  return visible;
 }
 
 if (hasSingleInstanceLock) {
@@ -2465,7 +2632,12 @@ app.whenReady().then(async () => {
   ipcMain.on("usageInsights:request", () => refreshUsageInsights().catch(() => {}));
   ipcMain.handle("window:minimize", () => mainWindow?.hide());
   ipcMain.handle("window:close", () => app.quit());
-  ipcMain.on("window:resizeFromCorner", (_event, value) => resizeMainWindowFromCorner(value));
+  ipcMain.on("window:resizeFromCorner", (event, value) => {
+    if (event.sender === mainWindow?.webContents) resizeMainWindowFromCorner(value);
+  });
+  ipcMain.on("window:rendererResizeActive", (event, value) => {
+    if (event.sender === mainWindow?.webContents) setRendererResizeActive(value);
+  });
   ipcMain.handle("stats:close", (event) => BrowserWindow.fromWebContents(event.sender)?.hide());
   ipcMain.handle("stats:open", () => showStatsWindow());
   ipcMain.handle("settings:open", (_event, section) => showSettingsWindow(normalizeSettingsSection(section)));

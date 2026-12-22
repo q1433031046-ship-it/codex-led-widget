@@ -1,0 +1,47 @@
+const assert = require('node:assert/strict');
+const {
+  resolveDisplayForBounds, resolveDockDisplay, reanchorDockedBounds,
+  settleDragBounds, planDragPlacement, pointInDisplayWorkArea, collapsedBounds, expandedShapeRects
+} = require('../src/main/magnet-controller');
+const left={id:'left',scaleFactor:1,bounds:{x:-1920,y:0,width:1920,height:1080},workArea:{x:-1920,y:0,width:1920,height:1040}};
+const right={id:'right',scaleFactor:1.5,bounds:{x:0,y:-100,width:1706,height:1060},workArea:{x:0,y:-100,width:1706,height:1020}};
+const displays=[left,right];
+const dock={x:-300,y:200,width:300,height:160};
+const collapsed=collapsedBounds(dock,left.workArea,'right');
+assert.equal(resolveDisplayForBounds(displays,collapsed).id,'right');
+assert.equal(resolveDockDisplay(displays,dock,'left').id,'left');
+assert.equal(resolveDockDisplay([right],dock,'left').id,'right');
+assert.equal(resolveDisplayForBounds(displays,{x:-50,y:200,width:100,height:100}).id,'right','half-open seam has one owner');
+assert.equal(pointInDisplayWorkArea({x:0,y:200},left.workArea),false,'adjacent monitor must not wake owner');
+assert.equal(pointInDisplayWorkArea({x:-1,y:200},left.workArea),true);
+const newLeft={...left,bounds:{x:2000,y:-900,width:1920,height:1080},workArea:{x:2000,y:-900,width:1920,height:1040}};
+let relocated=reanchorDockedBounds(dock,left.workArea,newLeft,'right',1);
+assert.deepEqual(relocated,{x:3620,y:-700,width:300,height:160},'keep relative edge placement when rearranging a known monitor');
+let recovered=reanchorDockedBounds(dock,left.workArea,right,'right',1);
+assert.equal(recovered.x+recovered.width,right.workArea.x+right.workArea.width);
+assert.equal(recovered.width,200); assert.equal(recovered.height,107);
+assert.deepEqual(reanchorDockedBounds(recovered,right.workArea,right,'right',1.5),recovered,'repeat does not rescale or drift');
+const dragOrigin={bounds:{x:-500,y:200,width:300,height:150},scaleFactor:1};
+let settled=settleDragBounds({x:500,y:200,width:300,height:150},right,dragOrigin);
+assert.equal(settled.width,200); assert.equal(settled.height,100);
+let nativeAdjusted=settleDragBounds({x:550,y:225,width:200,height:100},right,dragOrigin);
+assert.deepEqual(nativeAdjusted,{x:550,y:225,width:200,height:100},'native DPI-adjusted size must not be converted twice');
+assert.deepEqual(settleDragBounds({x:620,y:250,width:340,height:210},right,null),{x:620,y:250,width:340,height:210},'non-native move preserves resized geometry');
+const deliberateEdge = planDragPlacement({x:0,y:250,width:300,height:150},right,dragOrigin,{magnetic:true,threshold:30});
+assert.equal(deliberateEdge.edge,'left','DPI shrink cannot move an intentional release away from the snap edge');
+assert.equal(deliberateEdge.bounds.x,0);
+assert.equal(deliberateEdge.bounds.width,200);
+assert.equal(planDragPlacement({x:0,y:250,width:300,height:150},right,dragOrigin,{magnetic:false}).edge,null);
+let clip=expandedShapeRects(collapsed,left.workArea);
+assert.deepEqual(clip,[{x:0,y:0,width:7,height:160}],'collapsed window cannot expose content on adjacent display');
+const above={id:'above',scaleFactor:2,bounds:{x:100,y:-900,width:1200,height:900},workArea:{x:100,y:-860,width:1200,height:860}};
+const bottom={id:'bottom',scaleFactor:1.25,bounds:{x:0,y:0,width:1600,height:950},workArea:{x:0,y:0,width:1600,height:920}};
+const topDock={x:320,y:-170,width:300,height:170};
+const topCollapsed=collapsedBounds(topDock,above.workArea,'bottom',{strip:7});
+assert.equal(resolveDisplayForBounds([above,bottom],topCollapsed).id,'bottom');
+assert.equal(resolveDockDisplay([above,bottom],topDock,'above').id,'above');
+assert.equal(pointInDisplayWorkArea({x:350,y:0},above.workArea),false);
+assert.deepEqual(expandedShapeRects(topCollapsed,above.workArea),[{x:0,y:0,width:300,height:7}]);
+const turned=reanchorDockedBounds(topDock,above.workArea,{...above,workArea:{x:100,y:-1200,width:900,height:1200}},'bottom',2);
+assert.equal(turned.y+turned.height,0);assert.ok(turned.x>=100&&turned.x+turned.width<=1000);
+console.log('multiscreen-docking-tests-passed');

@@ -1,0 +1,44 @@
+name: Windows preview build
+on:
+  push:
+    branches: ['release/v1.3.0-beta.1']
+permissions:
+  contents: write
+concurrency:
+  group: led-preview-v1.3.0-beta.1
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install pinned package manager and dependencies
+        run: |
+          npm install --global pnpm@11.19.0
+          pnpm install --frozen-lockfile
+      - name: Regression tests
+        run: pnpm run test
+      - name: Electron window lifecycle smoke test
+        run: pnpm run test:tray-runtime
+        timeout-minutes: 3
+      - name: Build Windows x64 installer
+        run: pnpm run release
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: Verify installer
+        shell: pwsh
+        run: |
+          $p = 'dist/Codex-Quota-Desktop-Assistant-1.3.0-beta.1-Windows-x64-Setup.exe'
+          if (!(Test-Path $p) -or (Get-Item $p).Length -lt 1000000) { throw 'Installer missing or implausibly small' }
+          Get-FileHash $p -Algorithm SHA256
+      - name: Publish prerelease
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v1.3.0-beta.1 'dist/Codex-Quota-Desktop-Assistant-1.3.0-beta.1-Windows-x64-Setup.exe' --repo "${{ github.repository }}" --target "${{ github.sha }}" --prerelease --latest=false --title 'v1.3.0-beta.1 | 多屏磁吸重构预览' --notes-file RELEASE_NOTES_v1.3.0-beta.1.md
+          if ($LASTEXITCODE -ne 0) { throw 'Release creation failed' }

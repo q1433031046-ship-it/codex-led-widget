@@ -49,7 +49,9 @@ app.whenReady().then(() => {
     cancelMagnetRetract() { cleanupCalls.push("retract"); },
     rebuildTrayMenu() { cleanupCalls.push("menu"); },
     clearTimeout() {}, mainWindowStateSaveTimer: null,
-    magnetProgrammaticMoveResetTimer: null, magnetProgrammaticMove: true
+    magnetProgrammaticMoveResetTimer: null, magnetProgrammaticMove: true,
+    magnetNativeMoveActive: false, magnetNativeResizeActive: false,
+    magnetUserMoveActive: false, magnetRendererResizeActive: false, magnetDragOrigin: null
   });
   const closedHandler = source.match(/mainWindow\.on\("closed", \(\) => \{[\s\S]*?\n  \}\);/);
   assert.ok(closedHandler, "main window must clear its reference on closed");

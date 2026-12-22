@@ -64,8 +64,8 @@ function resolveDisplayForBounds(displays, bounds, rememberedId = null, options 
     if (insideRememberedBand) return remembered;
   }
   const centered = candidates.find((display) =>
-    center.x >= display.bounds.x && center.x <= display.bounds.x + display.bounds.width &&
-    center.y >= display.bounds.y && center.y <= display.bounds.y + display.bounds.height
+    center.x >= display.bounds.x && center.x < display.bounds.x + display.bounds.width &&
+    center.y >= display.bounds.y && center.y < display.bounds.y + display.bounds.height
   );
   if (centered) return centered;
 
@@ -76,14 +76,16 @@ function resolveDisplayForBounds(displays, bounds, rememberedId = null, options 
       area: intersectionArea(bounds, display.bounds),
       remembered: display === remembered ? 1 : 0,
       distance: Math.hypot(
-        center.x - (display.bounds.x + display.bounds.width / 2),
-        center.y - (display.bounds.y + display.bounds.height / 2)
-      )
+        Math.max(display.bounds.x - center.x, 0, center.x - (display.bounds.x + display.bounds.width)),
+        Math.max(display.bounds.y - center.y, 0, center.y - (display.bounds.y + display.bounds.height))
+      ),
+      centerDistance: Math.hypot(center.x - (display.bounds.x + display.bounds.width / 2),
+        center.y - (display.bounds.y + display.bounds.height / 2))
     }))
     .sort((left, right) => {
       if (right.area !== left.area) return right.area - left.area;
       if (left.area > 0 && right.area > 0 && right.remembered !== left.remembered) return right.remembered - left.remembered;
-      return left.distance - right.distance || right.remembered - left.remembered || left.index - right.index;
+      return left.distance - right.distance || right.remembered - left.remembered || left.centerDistance - right.centerDistance || left.index - right.index;
     });
   return ranked[0].display;
 }
@@ -124,6 +126,67 @@ function scaleBoundsForDisplay(bounds, fromScaleFactor, toScaleFactor, anchor = 
     y: Math.round(anchorPoint.y - (anchor?.y === "top" || anchor === "top" ? 0 : anchor?.y === "bottom" || anchor === "bottom" ? height : height / 2)),
     width,
     height
+  };
+}
+
+// A dock is anchored to a display identity, not to the temporary native
+// window rectangle (which may mostly lie on the neighbouring monitor).
+function resolveDockDisplay(displays, expandedBounds, displayId) {
+  const available = (Array.isArray(displays) ? displays : []).filter((d) => validRect(d?.workArea || d?.bounds));
+  const owner = displayId == null ? null : available.find((d) => String(d.id) === String(displayId));
+  return owner || resolveDisplayForBounds(available, expandedBounds, null);
+}
+
+function pointInDisplayWorkArea(point, area) {
+  return validRect(area) && Number.isFinite(point?.x) && Number.isFinite(point?.y) &&
+    point.x >= area.x && point.x < area.x + area.width &&
+    point.y >= area.y && point.y < area.y + area.height;
+}
+
+// Arrange a persisted, expanded rectangle relative to the old usable
+// monitor area. Scaling from the previous canonical bounds happens once.
+function reanchorDockedBounds(expandedBounds, previousWorkArea, display, edge, previousScale) {
+  const area = display?.workArea || display?.bounds;
+  if (!validRect(expandedBounds) || !validRect(area)) return { ...expandedBounds };
+  const old = validRect(previousWorkArea) ? previousWorkArea : null;
+  const scaled = scaleBoundsForDisplay(expandedBounds, previousScale, display.scaleFactor, edge);
+  if (!old) return snapExpandedBounds(scaled, area, edge);
+  const horizontal = edge === 'top' || edge === 'bottom';
+  const oldTravel = Math.max(0, horizontal ? old.width - expandedBounds.width : old.height - expandedBounds.height);
+  const oldOffset = horizontal ? expandedBounds.x - old.x : expandedBounds.y - old.y;
+  const fraction = oldTravel > 0 ? clamp(oldOffset / oldTravel, 0, 1) : 0;
+  const size = constrainBoundsToWorkArea(scaled, area);
+  if (horizontal) size.x = area.x + fraction * Math.max(0, area.width - size.width);
+  else size.y = area.y + fraction * Math.max(0, area.height - size.height);
+  return snapExpandedBounds(size, area, edge);
+}
+
+// Electron may already have changed the physical size while crossing a
+// mixed-DPI seam. Base the final size on the drag-start snapshot, not the
+// last intermediate dimensions, and preserve its final native center.
+function settleDragBounds(bounds, display, origin) {
+  if (!validRect(bounds) || !validRect(origin?.bounds)) return { ...bounds };
+  const from = normalizeScaleFactor(origin.scaleFactor), to = normalizeScaleFactor(display?.scaleFactor);
+  if (!from || !to || Math.abs(from - to) < 0.0001) return { ...bounds };
+  const target = scaleBoundsForDisplay(origin.bounds, from, to);
+  if (target.width === bounds.width && target.height === bounds.height) return { ...bounds };
+  return {
+    x: Math.round(bounds.x + (bounds.width - target.width) / 2),
+    y: Math.round(bounds.y + (bounds.height - target.height) / 2),
+    width: target.width, height: target.height
+  };
+}
+
+function planDragPlacement(bounds, display, origin, options = {}) {
+  const area = display.workArea || display.bounds;
+  const normalized = settleDragBounds(bounds, display, origin);
+  // Test the user's actual release point before changing dimensions for DPI.
+  // A shrink at the left/right seam must not make an intentional drop miss.
+  const edge = options.magnetic ? chooseSnapEdge(bounds, area, options) : null;
+  return {
+    edge,
+    bounds: edge ? snapExpandedBounds(normalized, area, edge)
+      : constrainBoundsToWorkArea(normalized, area)
   };
 }
 
@@ -294,6 +357,11 @@ module.exports = {
   intersectionArea,
   normalizeScaleFactor,
   resolveDisplayForBounds,
+  resolveDockDisplay,
+  reanchorDockedBounds,
+  settleDragBounds,
+  planDragPlacement,
+  pointInDisplayWorkArea,
   scaleBoundsForDisplay,
   snapExpandedBounds
 };

@@ -10,7 +10,7 @@ const main = fs.readFileSync(path.join(root, "src", "main", "main.js"), "utf8");
 assert.equal(packageJson.build.productName, "Codex 额度桌面助手");
 assert.equal(packageJson.name, "codex-led-widget", "Keep the internal package name so existing user data remains in place");
 assert.equal(packageJson.build.appId, "cn.codex.quota.widget", "Keep the Windows app identity stable across the rename");
-assert.equal(packageJson.version, "1.2.5", "Use a new patch version for the tray window lifecycle fix");
+assert.equal(packageJson.version, "1.3.0-beta.1", "Use the approved multi-display preview version");
 assert.equal(packageJson.build.win.target[0].target, "nsis", "The installed app must run directly instead of unpacking a portable build on every launch");
 assert.equal(packageJson.build.nsis.artifactName, `Codex-Quota-Desktop-Assistant-${packageJson.version}-Windows-x64-Setup.exe`);
 assert.equal(packageJson.build.nsis.uninstallDisplayName, `Codex 额度桌面助手 ${packageJson.version}`);

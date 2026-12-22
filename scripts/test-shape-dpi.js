@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
-const { scaleShapeRects, expandedShapeRects, collapsedShapeRects, constrainBoundsToWorkArea } = require("../src/main/magnet-controller");
+const { scaleShapeRects, expandedShapeRects, collapsedShapeRects, constrainBoundsToWorkArea, planDragPlacement } = require("../src/main/magnet-controller");
 
 const bounds = { x: 2560, y: 400, width: 300, height: 180 };
 const area = { x: 2560, y: 359, width: 1708, height: 1019 };
@@ -24,9 +24,9 @@ const fn = source.slice(start, source.indexOf("\n}", start) + 2);
 let shape;
 const context = vm.createContext({
   mainWindow: { isDestroyed: () => false, getBounds: () => bounds, setShape: (r) => { shape = r; } },
-  magnetState: { edge: "left", expanded: true }, magnetUserMoveActive: false,
+  magnetState: { edge: "left", expanded: true }, magnetUserMoveActive: false, magnetNativeResizeActive: false,
   magnetEnabled: () => true, magnetGeometry: { keepMeter: false, sideVisible: 7 },
-  MAGNET_VISIBLE_STRIP: 7, magnetDisplay: () => ({ workArea: area }),
+  MAGNET_VISIBLE_STRIP: 7, dockOwnerDisplay: () => ({ workArea: area }),
   screen: { getDisplayMatching: () => ({ scaleFactor: 1.5 }) },
   process: { platform: "win32" }, scaleShapeRects, expandedShapeRects, collapsedShapeRects
 });
@@ -46,7 +46,9 @@ const finishStart = source.indexOf("function handleMagnetMoveFinished(");
 vm.runInContext(source.slice(finishStart, source.indexOf("\n}", finishStart) + 2), context);
 Object.assign(context, {
   magnetEnabled: () => false, magnetProgrammaticMove: false,
-  constrainBoundsToWorkArea, reconcileMagnetDisplay() {},
+  constrainBoundsToWorkArea, planDragPlacement, magnetDragOrigin:null, MAGNET_SNAP_DISTANCE:30,MAGNET_CORNER_HYSTERESIS:10,
+  magnetDisplay:()=>({id:1,workArea:area,scaleFactor:1.5}),sameDisplayId:(a,b)=>a===b,rememberDisplay(){},
+  undockMainWindow(){context.setMainWindowShape("expanded");},
   saveWindowState() {}, windowStatePath: () => "unused",
   setMainWindowBoundsProgrammatically: (value) => Object.assign(bounds, value)
 });

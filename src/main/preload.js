@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld("codexQuota", {
   minimize: () => ipcRenderer.invoke("window:minimize"),
   close: () => ipcRenderer.invoke("window:close"),
   resizeWindowFromCorner: (value) => ipcRenderer.send("window:resizeFromCorner", value),
+  setRendererResizeActive: (value) => ipcRenderer.send("window:rendererResizeActive", value === true),
   closeStats: () => ipcRenderer.invoke("stats:close"),
   openStats: () => ipcRenderer.invoke("stats:open"),
   openSettings: (section) => ipcRenderer.invoke("settings:open", section),

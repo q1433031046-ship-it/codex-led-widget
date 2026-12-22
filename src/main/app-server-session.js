@@ -3,7 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const DEFAULT_TIMEOUT_MS = 30000;
-const CLIENT_VERSION = "1.2.5";
+const CLIENT_VERSION = "1.3.0-beta.1";
 
 function findVersionedCodexExecutables(binRoot) {
   try {

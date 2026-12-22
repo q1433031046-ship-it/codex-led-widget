@@ -710,6 +710,7 @@ function startColumnResize(event) {
   }
   event.currentTarget.dataset.dragging = "true";
   document.body.dataset.columnResizing = "true";
+  reportDockResizeInteraction();
   event.preventDefault();
   event.stopPropagation();
 }
@@ -730,6 +731,7 @@ function moveColumnResize(event) {
 function finishColumnResize() {
   if (!columnResizeSession) return;
   columnResizeSession = null;
+  reportDockResizeInteraction();
   delete elements.columnResizeHandle.dataset.dragging;
   delete document.body.dataset.columnResizing;
   window.codexQuota.setColumnSizing(displayPreferences.columnSizing);
@@ -830,6 +832,7 @@ function startMeterResize(event) {
   }
   meterResizeSession.handle.dataset.dragging = "true";
   document.body.dataset.meterResizing = meterResizeSession.edge;
+  reportDockResizeInteraction();
   event.preventDefault();
   event.stopPropagation();
 }
@@ -874,6 +877,7 @@ function finishMeterResize() {
   const session = meterResizeSession;
   if (!session) return;
   meterResizeSession = null;
+  reportDockResizeInteraction();
   delete session.handle.dataset.dragging;
   delete document.body.dataset.meterResizing;
   displayPreferences = { ...displayPreferences, meterSizing: normalizeMeterSizing(session.sizing) };
@@ -943,8 +947,10 @@ function startCardResize(event) {
     pairWeight: sizing[sourceKey] + sizing[nextKey],
     sizing
   };
+  try { handle.setPointerCapture?.(event.pointerId); } catch {}
   handle.dataset.dragging = "true";
   document.body.dataset.cardResizing = "true";
+  reportDockResizeInteraction();
   event.preventDefault();
   event.stopPropagation();
 }
@@ -989,6 +995,7 @@ function startCardCornerResize(event) {
   }
   handle.dataset.dragging = "true";
   document.body.dataset.cardResizing = cardResizeSession.corner;
+  reportDockResizeInteraction();
   event.preventDefault();
   event.stopPropagation();
 }
@@ -1033,6 +1040,7 @@ function finishCardResize() {
   const session = cardResizeSession;
   if (!session) return;
   cardResizeSession = null;
+  reportDockResizeInteraction();
   delete session.handle.dataset.dragging;
   delete document.body.dataset.cardResizing;
   displayPreferences = { ...displayPreferences, cardSizing: normalizeCardSizing(session.sizing) };
@@ -1042,6 +1050,16 @@ function finishCardResize() {
     window.codexQuota.setColumnSizing(displayPreferences.columnSizing);
   }
   window.requestAnimationFrame(renderUsageCharts);
+}
+
+function reportDockResizeInteraction() {
+  window.codexQuota.setRendererResizeActive?.(Boolean(cardResizeSession || meterResizeSession || columnResizeSession));
+}
+
+function finishAllResizeInteractions() {
+  finishCardResize();
+  finishMeterResize();
+  finishColumnResize();
 }
 
 function chartTimeLabel(value, source) {
@@ -1550,6 +1568,8 @@ window.addEventListener("pointerup", finishColumnResize);
 window.addEventListener("pointercancel", finishCardResize);
 window.addEventListener("pointercancel", finishMeterResize);
 window.addEventListener("pointercancel", finishColumnResize);
+window.addEventListener("lostpointercapture", finishAllResizeInteractions, true);
+window.addEventListener("blur", finishAllResizeInteractions);
 
 window.codexQuota.onRefresh(() => refreshQuota({ force: true }));
 window.codexQuota.onQuotaUpdated((value) => {
