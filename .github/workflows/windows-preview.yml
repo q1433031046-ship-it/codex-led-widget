@@ -26,7 +26,7 @@ jobs:
         run: pnpm run test:tray-runtime
         timeout-minutes: 3
       - name: Build Windows x64 installer
-        run: pnpm run release
+        run: pnpm exec electron-builder --win nsis --publish never
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       - name: Verify installer
