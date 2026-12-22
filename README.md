@@ -1,5 +1,9 @@
 # Codex 额度桌面助手
 
+> **v1.3.0-beta.1 多屏磁吸预览版**：本分支用于测试重构后的磁吸和跨屏行为。真实双屏环境尚待验证，稳定下载请继续使用 v1.2.5。本分支的构建产物为 `Codex-Quota-Desktop-Assistant-1.3.0-beta.1-Windows-x64-Setup.exe`。详见 [预览版本说明](RELEASE_NOTES_v1.3.0-beta.1.md)。
+
+> **Multi-monitor preview:** physical dual-monitor behavior still needs validation. The stable download remains v1.2.5.
+
 <p align="center">
   <img src="assets/1.png" width="900" alt="Codex 额度桌面助手功能概览：实时额度、消耗趋势、Token 费用与日历统计" />
 </p>
@@ -92,16 +96,11 @@ pnpm run dev
 pnpm run release
 ```
 
-输出位于 `dist/Codex-Quota-Desktop-Assistant-1.2.5-Windows-x64-Setup.exe`。安装后的程序直接从安装目录运行，不会在每次启动时向临时目录解压完整副本。
+输出位于 `dist/Codex-Quota-Desktop-Assistant-1.3.0-beta.1-Windows-x64-Setup.exe`。安装后的程序直接从安装目录运行，不会在每次启动时向临时目录解压完整副本。
 
 ## GitHub 发布
 
-正式版本由维护者在本地完成检查和构建，再将唯一的 Windows `.exe` 上传到 GitHub Releases。
-
-```powershell
-git tag v1.2.5
-git push origin v1.2.5
-```
+本预览分支的 Windows 构建通过 GitHub Actions 执行回归及窗口生命周期测试，成功后发布预览安装包。正式版继续保留在主分支。
 
 ## 项目结构
 
